@@ -20,6 +20,7 @@ from app.models import (
     SearchRun,
 )
 from app.providers.ignav import IgnavClient, IgnavError
+from app.notifications.telegram import TelegramNotifier
 from app.schemas.api import (
     AirportOut,
     FullConfigResponse,
@@ -140,6 +141,24 @@ def scheduler_status(db: Session = Depends(get_db)) -> dict[str, Any]:
         "schedule_minute": cfg.schedule_minute if cfg else 0,
         "timezone": cfg.timezone if cfg else "America/Argentina/Cordoba",
     }
+
+
+@router.post("/notifications/test", tags=["notifications"])
+async def test_telegram_notification() -> dict[str, Any]:
+    """Envía un mensaje de prueba al chat/grupo de Telegram configurado en .env."""
+    notifier = TelegramNotifier()
+    if not notifier.is_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Falta configurar TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID en .env.",
+        )
+    try:
+        await notifier.send_message(
+            "Flight Monitor conectado correctamente a este grupo de Telegram."
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"sent": True}
 
 
 class DiscoveryTriggerRequest(BaseModel):

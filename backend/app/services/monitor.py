@@ -9,9 +9,11 @@ from app.models import (
     CheapestDateResult,
     FlightOffer,
     PassengerConfiguration,
+    Recommendation,
     SearchConfig,
     SearchRun,
 )
+from app.notifications.telegram import TelegramNotifier, dispatch_notifications_for_run
 from app.providers.ignav import IgnavClient, IgnavError
 from app.services.candidates import select_validation_candidates
 from app.services.persistence import (
@@ -61,6 +63,7 @@ async def run_full_monitoring(
     *,
     trigger_type: str = "MANUAL",
     max_booking_link_offers: int = 5,
+    notifier: TelegramNotifier | None = None,
 ) -> SearchRun:
     """
     Ejecuta el flujo completo de 5 etapas:
@@ -228,9 +231,11 @@ async def run_full_monitoring(
                     errors.append(f"booking-links offer={offer.id}: {exc}")
 
             # Etapa 5: Recomendaciones determinísticas sobre las ofertas priorizadas
+            all_recommendations: list[Recommendation] = []
             for offer in prioritized_offers:
                 recs = generate_recommendations_for_offer(db, offer, search_cfg)
-                recommendations_created += len(recs)
+                all_recommendations.extend(recs)
+            recommendations_created = len(all_recommendations)
 
             has_any_data = len(cheapest_rows) > 0 or len(validated_offers) > 0
             if errors and has_any_data:
@@ -240,6 +245,17 @@ async def run_full_monitoring(
             else:
                 run.status = "COMPLETED"
 
+            notifications_sent = await dispatch_notifications_for_run(
+                db,
+                run,
+                search_cfg,
+                cheapest_rows,
+                validated_offers,
+                all_recommendations,
+                notifier=notifier,
+                ignav_client=client,
+            )
+
             run.summary = {
                 "routes_configured": len(origins) * len(destinations),
                 "cheapest_dates_saved": len(cheapest_rows),
@@ -247,6 +263,7 @@ async def run_full_monitoring(
                 "offers_validated": len(validated_offers),
                 "booking_links_saved": links_fetched,
                 "recommendations_created": recommendations_created,
+                "notifications_sent": notifications_sent,
                 "errors": errors,
             }
             if errors and not has_any_data:
