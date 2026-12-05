@@ -1,0 +1,28 @@
+# Entorno y secretos
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / Next.js (Fase 4)
+node_modules/
+.next/
+out/
+dist/
+
+# Logs e IDE
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
