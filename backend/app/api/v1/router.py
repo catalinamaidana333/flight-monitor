@@ -33,12 +33,14 @@ from app.schemas.api import (
     SearchConfigOut,
     SearchRunOut,
 )
+from app.services.monitor import MonitoringAlreadyRunningError, run_full_monitoring
 from app.services.persistence import (
     save_booking_links,
     save_cheapest_dates_results,
     save_round_trip_offers,
 )
 from app.services.seed import ensure_initial_data
+from app.scheduler.runner import get_scheduler_status, reschedule_monitor_job
 
 router = APIRouter(prefix="/api/v1")
 
@@ -100,7 +102,40 @@ def update_config(
                 airport.is_active = toggle.is_active
 
     db.commit()
+    reschedule_monitor_job(
+        enabled=search_cfg.scheduler_enabled,
+        hour=search_cfg.schedule_hour,
+        minute=search_cfg.schedule_minute,
+        tz_name=search_cfg.timezone,
+    )
     return get_config(db)
+
+
+@router.post("/search/run-full", response_model=SearchRunOut, tags=["search"])
+async def trigger_full_monitoring(
+    db: Session = Depends(get_db),
+    client: IgnavClient = Depends(get_ignav_client),
+) -> SearchRunOut:
+    """Ejecuta manualmente el flujo completo de 5 etapas."""
+    try:
+        run = await run_full_monitoring(db, client, trigger_type="MANUAL")
+    except MonitoringAlreadyRunningError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return SearchRunOut.model_validate(run)
+
+
+@router.get("/scheduler/status", tags=["system"])
+def scheduler_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+    ensure_initial_data(db)
+    cfg = db.scalar(select(SearchConfig).limit(1))
+    status = get_scheduler_status()
+    return {
+        **status,
+        "scheduler_enabled": cfg.scheduler_enabled if cfg else False,
+        "schedule_hour": cfg.schedule_hour if cfg else 9,
+        "schedule_minute": cfg.schedule_minute if cfg else 0,
+        "timezone": cfg.timezone if cfg else "America/Argentina/Cordoba",
+    }
 
 
 class DiscoveryTriggerRequest(BaseModel):

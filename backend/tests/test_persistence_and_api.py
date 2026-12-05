@@ -33,7 +33,8 @@ def db_session() -> Session:
 
 
 @pytest.fixture()
-def client(db_session: Session) -> TestClient:
+def client(db_session: Session, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("DISABLE_SCHEDULER", "1")
     def override_get_db():
         try:
             yield db_session
