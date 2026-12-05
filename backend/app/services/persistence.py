@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -220,6 +221,38 @@ def save_round_trip_offers(
     return saved
 
 
+_EPHEMERAL_TRACKING_PARAMS = {
+    "gclid",
+    "gclsrc",
+    "dclid",
+    "fbclid",
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_content",
+    "utm_term",
+}
+
+
+def sanitize_booking_url(url: str) -> str:
+    """
+    Elimina parámetros de tracking publicitario efímeros (gclid, utm_*) en URLs
+    directas de aerolíneas (ej. latamairlines.com) para evitar timeouts de sesión,
+    manteniendo intactos los parámetros funcionales como dataFlight o redirectores.
+    """
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if "sjv.io" in host or not parsed.query:
+        return url
+    filtered_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in _EPHEMERAL_TRACKING_PARAMS
+    ]
+    new_query = urlencode(filtered_params)
+    return urlunparse(parsed._replace(query=new_query))
+
+
 def save_booking_links(
     db: Session,
     offer: FlightOffer,
@@ -232,14 +265,16 @@ def save_booking_links(
     )
     saved: list[BookingLink] = []
     for item in response.links:
-        if item.url in existing_urls:
+        clean_url = sanitize_booking_url(item.url)
+        if clean_url in existing_urls:
             continue
+        existing_urls.add(clean_url)
         link = BookingLink(
             offer_id=offer.id,
             provider_name=item.provider_name,
             provider_type=item.provider_type,
             fare_name=item.fare_name,
-            url=item.url,
+            url=clean_url,
             legs=item.legs,
             leg_indexes=item.leg_indexes,
             fetched_at=now,

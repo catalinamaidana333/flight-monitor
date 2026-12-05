@@ -11,7 +11,8 @@ from app.core.database import Base
 from app.models import Airport, CheapestDateResult, PriceHistory, Recommendation, SearchConfig, SearchRun
 from app.providers.ignav import IgnavClient
 from app.services.candidates import select_validation_candidates
-from app.services.monitor import run_full_monitoring
+from app.services.monitor import build_discovery_windows, run_full_monitoring
+from app.services.persistence import sanitize_booking_url
 from app.services.recommendations import generate_recommendations_for_offer
 from app.services.seed import ensure_initial_data
 
@@ -95,6 +96,8 @@ async def test_full_monitoring_pipeline_and_recommendations(db_session: Session)
     cfg = db_session.scalar(select(SearchConfig).limit(1))
     assert cfg is not None
     cfg.max_exact_validations = 2
+    cfg.min_stay_days = 14
+    cfg.max_stay_days = 14
 
     # Insertar historial VERIFIED previo más caro en IGU->GIG para probar detección de baja de precio
     db_session.add(
@@ -195,3 +198,78 @@ async def test_full_monitoring_pipeline_and_recommendations(db_session: Session)
     assert "WITHIN_BUDGET" in codes
     assert "PRICE_DROP" in codes
     assert "BAGGAGE_UNVERIFIED" in codes
+
+
+def test_discovery_windows_respects_return_limit_and_stay_range() -> None:
+    windows = build_discovery_windows(
+        window_start=date(2027, 3, 13),
+        window_end=date(2027, 3, 27),
+        min_stay_days=10,
+        max_stay_days=11,
+    )
+    assert windows == [
+        (date(2027, 3, 13), date(2027, 3, 17), 10),
+        (date(2027, 3, 13), date(2027, 3, 16), 11),
+    ]
+
+
+def test_candidate_selection_rejects_out_of_window_dates(db_session: Session) -> None:
+    cfg = db_session.scalar(select(SearchConfig).limit(1))
+    assert cfg is not None
+    cfg.window_start_date = date(2027, 3, 13)
+    cfg.window_end_date = date(2027, 3, 27)
+    cfg.min_stay_days = 10
+    cfg.max_stay_days = 11
+
+    run = SearchRun(run_type="DISCOVERY", trigger_type="MANUAL", status="COMPLETED")
+    db_session.add(run)
+    db_session.flush()
+    now = datetime.now(UTC)
+
+    out_of_window = CheapestDateResult(
+        run_id=run.id,
+        origin="IGU",
+        destination="SDU",
+        departure_date=date(2027, 3, 16),
+        return_date=date(2027, 3, 30),  # Excede el 27/03 y tiene 14 días
+        adults=4,
+        availability_status="priced",
+        total_price=Decimal("500.00"),
+        currency="USD",
+        verification_status="ESTIMATED",
+        queried_at=now,
+        raw_payload={},
+    )
+    valid = CheapestDateResult(
+        run_id=run.id,
+        origin="IGU",
+        destination="SDU",
+        departure_date=date(2027, 3, 15),
+        return_date=date(2027, 3, 25),  # 10 días dentro de ventana
+        adults=4,
+        availability_status="priced",
+        total_price=Decimal("750.00"),
+        currency="USD",
+        verification_status="ESTIMATED",
+        queried_at=now,
+        raw_payload={},
+    )
+    selected = select_validation_candidates([out_of_window, valid], cfg)
+    assert len(selected) == 1
+    assert selected[0].cheapest_result.departure_date == date(2027, 3, 15)
+
+
+def test_sanitize_booking_url_strips_tracking_only_on_direct_airline_links() -> None:
+    latam_raw = (
+        "https://www.latamairlines.com/br/pt/oferta-voos?"
+        "dataFlight=%7B%22tripTypeSelected%22%3A%7B%22value%22%3A%22RT%22%7D%7D"
+        "&sort=PRICE,asc&utm_medium=metasearch&utm_source=gfs&gclid=ABC123&gclsrc=gf"
+    )
+    cleaned = sanitize_booking_url(latam_raw)
+    assert "dataFlight=" in cleaned
+    assert "sort=PRICE" in cleaned
+    assert "gclid=" not in cleaned
+    assert "utm_source=" not in cleaned
+
+    redirector = "https://britishairwaysmetasearch.sjv.io/55LN9D?SubId1=xyz123"
+    assert sanitize_booking_url(redirector) == redirector

@@ -45,6 +45,13 @@ def select_validation_candidates(
         ):
             continue
 
+        # Regla estricta: ida y vuelta dentro de la ventana y estadía dentro de [min_stay_days, max_stay_days]
+        if item.departure_date < config.window_start_date or item.return_date > config.window_end_date:
+            continue
+        stay_days = (item.return_date - item.departure_date).days
+        if stay_days < config.min_stay_days or stay_days > config.max_stay_days:
+            continue
+
         key = (item.origin, item.destination, item.departure_date, item.return_date)
         if key in seen_keys:
             continue

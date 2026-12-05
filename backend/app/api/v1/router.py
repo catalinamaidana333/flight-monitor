@@ -33,7 +33,11 @@ from app.schemas.api import (
     SearchConfigOut,
     SearchRunOut,
 )
-from app.services.monitor import MonitoringAlreadyRunningError, run_full_monitoring
+from app.services.monitor import (
+    MonitoringAlreadyRunningError,
+    build_discovery_windows,
+    run_full_monitoring,
+)
 from app.services.persistence import (
     save_booking_links,
     save_cheapest_dates_results,
@@ -175,11 +179,20 @@ async def trigger_discovery(
             ).all()
         )
     )
-    stay_days = (
-        payload.stay_days
-        if payload and payload.stay_days is not None
-        else (search_cfg.preferred_return_start - search_cfg.preferred_departure_start).days
-    )
+    if payload and payload.stay_days is not None:
+        discovery_windows = build_discovery_windows(
+            search_cfg.window_start_date,
+            search_cfg.window_end_date,
+            payload.stay_days,
+            payload.stay_days,
+        )
+    else:
+        discovery_windows = build_discovery_windows(
+            search_cfg.window_start_date,
+            search_cfg.window_end_date,
+            search_cfg.min_stay_days,
+            search_cfg.max_stay_days,
+        )
 
     run = SearchRun(run_type="DISCOVERY", trigger_type="MANUAL", status="RUNNING")
     db.add(run)
@@ -190,20 +203,27 @@ async def trigger_discovery(
     errors: list[str] = []
     for orig in origins:
         for dest in destinations:
-            try:
-                res = await client.search_cheapest_dates(
-                    origin=orig,
-                    destination=dest,
-                    start_date=search_cfg.window_start_date,
-                    end_date=search_cfg.window_end_date,
-                    stay_days=stay_days,
-                    adults=pax_cfg.adults,
-                    market=search_cfg.market,
-                )
-                saved = save_cheapest_dates_results(db, run, res)
-                total_items += len(saved)
-            except IgnavError as exc:
-                errors.append(f"{orig}->{dest}: {exc}")
+            for start_d, end_d, stay_days in discovery_windows:
+                try:
+                    res = await client.search_cheapest_dates(
+                        origin=orig,
+                        destination=dest,
+                        start_date=start_d,
+                        end_date=end_d,
+                        stay_days=stay_days,
+                        adults=pax_cfg.adults,
+                        market=search_cfg.market,
+                    )
+                    res.items = [
+                        it
+                        for it in res.items
+                        if search_cfg.window_start_date <= it.departure_date
+                        and (it.return_date is None or it.return_date <= search_cfg.window_end_date)
+                    ]
+                    saved = save_cheapest_dates_results(db, run, res)
+                    total_items += len(saved)
+                except IgnavError as exc:
+                    errors.append(f"{orig}->{dest} ({stay_days}d): {exc}")
 
     run.finished_at = datetime.now(UTC)
     run.status = "PARTIAL" if errors and total_items > 0 else ("FAILED" if errors else "COMPLETED")
@@ -308,12 +328,19 @@ def list_offers(
     origin: str | None = None,
     destination: str | None = None,
     departure_date: date | None = None,
+    return_date: date | None = None,
     max_price: Decimal | None = None,
     airline: str | None = None,
     verification_status: str | None = None,
+    diversify_dates: bool = True,
+    max_per_date: int = Query(default=3, ge=1, le=20),
+    respect_config_window: bool = True,
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> list[OfferSummaryOut]:
+    ensure_initial_data(db)
+    search_cfg = db.scalar(select(SearchConfig).limit(1))
+
     stmt = (
         select(FlightOffer)
         .options(
@@ -321,14 +348,20 @@ def list_offers(
             selectinload(FlightOffer.booking_links),
         )
         .order_by(FlightOffer.total_price.asc(), desc(FlightOffer.queried_at))
-        .limit(limit)
     )
+    if respect_config_window and search_cfg is not None:
+        stmt = stmt.where(
+            FlightOffer.departure_date >= search_cfg.window_start_date,
+            FlightOffer.return_date <= search_cfg.window_end_date,
+        )
     if origin:
         stmt = stmt.where(FlightOffer.origin == origin.upper())
     if destination:
         stmt = stmt.where(FlightOffer.destination == destination.upper())
     if departure_date:
         stmt = stmt.where(FlightOffer.departure_date == departure_date)
+    if return_date:
+        stmt = stmt.where(FlightOffer.return_date == return_date)
     if max_price is not None:
         stmt = stmt.where(FlightOffer.total_price <= max_price)
     if verification_status:
@@ -340,8 +373,31 @@ def list_offers(
             | FlightOffer.inbound_carrier.ilike(pattern)
         )
 
-    offers = db.scalars(stmt).all()
-    return [OfferSummaryOut.model_validate(o) for o in offers]
+    raw_offers = db.scalars(stmt.limit(500 if diversify_dates else limit)).all()
+
+    if respect_config_window and search_cfg is not None:
+        raw_offers = [
+            o
+            for o in raw_offers
+            if search_cfg.min_stay_days <= (o.return_date - o.departure_date).days <= search_cfg.max_stay_days
+        ]
+
+    if not diversify_dates:
+        return [OfferSummaryOut.model_validate(o) for o in raw_offers[:limit]]
+
+    # Diversificar por combinación (origen, destino, ida, vuelta) para evitar resultados repetidos de un único par de fechas
+    counts_by_date: dict[tuple[str, str, date, date], int] = {}
+    selected: list[FlightOffer] = []
+    for offer in raw_offers:
+        key = (offer.origin, offer.destination, offer.departure_date, offer.return_date)
+        current_count = counts_by_date.get(key, 0)
+        if current_count < max_per_date:
+            counts_by_date[key] = current_count + 1
+            selected.append(offer)
+            if len(selected) >= limit:
+                break
+
+    return [OfferSummaryOut.model_validate(o) for o in selected]
 
 
 @router.get("/offers/{offer_id}", response_model=OfferDetailOut, tags=["offers"])
